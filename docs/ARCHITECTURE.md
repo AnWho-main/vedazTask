@@ -22,7 +22,7 @@
 | --- | --- |
 | User | name, email, passwordHash, avatarUrl, about, lastSeenAt |
 | Chat | participants[2], pairKey (unique "idA:idB", so a pair has one chat), lastActivityAt |
-| Message | chat, sender, content (max 4000), attachments[], reactions[{ user, emoji }], type (`text`), status (`sent` / `delivered` / `read`) |
+| Message | chat, sender, content (max 4000), attachments[], reactions[{ user, emoji }], replyTo, editedAt, deletedFor[], deletedForEveryone, deletedAt, type (`text`), status (`sent` / `delivered` / `read`) |
 
 ## Sending a message
 
@@ -52,7 +52,9 @@ Client → server
 
 | Event | Payload | Notes |
 | --- | --- | --- |
-| `newMessage` | `{ chatId, message, _id }` + ack `{ ok, error? }` | text only; attachments go through REST |
+| `newMessage` | `{ chatId, message, _id, replyTo? }` + ack `{ ok, error? }` | text (and optional reply target in the same chat); attachments go through REST |
+| `editMessage` | `{ chatId, messageId, content }` + ack `{ ok, message?, error? }` | edits sender's text message within 15 minutes |
+| `deleteMessage` | `{ chatId, messageId, scope }` + ack `{ ok, result?, error? }` | `scope`: `'me'` or `'everyone'` (sender only, within 1 hour; deletes attachments from disk) |
 | `reactMessage` | `{ chatId, messageId, emoji }` + ack `{ ok, reactions?, error? }` | sets, changes, or toggles/clears (`null`/`""` or same emoji) a user's reaction |
 | `message_delivered` | `{ chatId, messageIds }` | |
 | `messages_read` | `{ chatId, messageIds }` | |
@@ -64,6 +66,8 @@ Server → client
 | --- | --- | --- |
 | `messageSent` | message DTO | the sender's apps |
 | `newMessageReceived` | message DTO | the receiver's apps |
+| `messageEdited` | `{ chatId, messageId, content, editedAt }` | both participants' apps |
+| `messageDeleted` | `{ chatId, messageId, scope, deletedAt?, lastMessage?, unreadCount? }` | deleter (`'me'`) or both participants (`'everyone'`) |
 | `messageReaction` | `{ chatId, messageId, reactions }` | both participants' apps |
 | `messages_status` | `{ chatId, messageIds, status }` | the sender's apps |
 | `typing` / `stopTyping` | `{ chatId, senderId }` | the other person |
@@ -79,10 +83,13 @@ Server → client
 | `GET /chats` | my chats with `lastMessage` and `unreadCount` |
 | `POST /chats {userId}` | open (or create) the chat with someone |
 | `GET /chats/:chatId` | one chat |
-| `GET /messages/:chatId?limit&before` | a page of messages, oldest first. `before` = id of the oldest you have. Returns `hasMore` |
+| `GET /messages/:chatId?limit&before&until` | a page of messages, oldest first. `before` = id of the oldest you have; `until` = load down to an older target message. Returns `hasMore` |
+| `GET /messages/:chatId/search?q&page&limit` | paginated text search inside a chat (uses MongoDB text index with substring fallback) |
 | `PUT /messages/read/:chatId` | mark everything from the other person as read |
 | `PUT /messages/:chatId/:messageId/reaction` | `{ emoji }` — set, toggle, or clear (`null`/`""`) your reaction |
-| `POST /messages/attachments` | multipart: `chatId`, `id?`, `content?`, `files[]` |
+| `PATCH /messages/:chatId/:messageId` | `{ content }` — edit sender's text within 15 minutes |
+| `DELETE /messages/:chatId/:messageId?scope=me\|everyone` | delete for me, or for everyone (sender only, within 1 hour) |
+| `POST /messages/attachments` | multipart: `chatId`, `id?`, `content?`, `replyTo?`, `files[]` |
 
 All routes except register/login need `Authorization: Bearer <token>`. Sockets send the token in `auth.token`.
 
