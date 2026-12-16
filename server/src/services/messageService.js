@@ -1,11 +1,23 @@
 const mongoose = require('mongoose');
 const Chat = require('../models/chat.model');
 const Message = require('../models/message.model');
+const HttpError = require('../utils/httpError');
 const { toMessageDto } = require('../utils/messageDto');
 const { emitToUser, isOnline } = require('../socket/realtime');
-const { otherParticipant } = require('../utils/chatAccess');
+const { isId, otherParticipant } = require('../utils/chatAccess');
 
 const STATUS_RANK = { sent: 0, delivered: 1, read: 2 };
+const MAX_EMOJI_LENGTH = 16;
+const graphemeSegmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
+
+/** Validates that a reaction is a single emoji grapheme (blocks plain text, HTML, or multi-emoji strings). */
+const isValidReactionEmoji = (value) => {
+	if (typeof value !== 'string') return false;
+	const trimmed = value.trim();
+	if (!trimmed || trimmed.length > MAX_EMOJI_LENGTH) return false;
+	if ([...graphemeSegmenter.segment(trimmed)].length !== 1) return false;
+	return /\p{Extended_Pictographic}/u.test(trimmed) && !/[<>\s\x00-\x1f]/.test(trimmed);
+};
 
 /**
  * Saves a message and delivers it live.
@@ -57,4 +69,56 @@ const advanceStatus = async ({ chatId, receiverId, messageIds, status }) => {
 	return rows.map((r) => String(r._id));
 };
 
-module.exports = { createMessage, advanceStatus, isOnline };
+/**
+ * Sets, changes, or removes a user's reaction on a message in `chat` (at most one reaction per user per message).
+ * Passing the user's current emoji or an empty/null emoji removes their reaction; a different emoji replaces it.
+ * Broadcasts `messageReaction` to all participants (so both the partner and the user's other open tabs stay in sync).
+ */
+const reactToMessage = async ({ chat, messageId, userId, emoji }) => {
+	if (!isId(messageId)) throw new HttpError(400, 'Invalid message id');
+	const wantsClear = emoji === null || emoji === undefined || (typeof emoji === 'string' && emoji.trim() === '');
+	const cleanEmoji = wantsClear ? '' : typeof emoji === 'string' ? emoji.trim() : '';
+	if (!wantsClear && !isValidReactionEmoji(cleanEmoji)) {
+		throw new HttpError(400, 'Invalid reaction emoji');
+	}
+
+	const existing = await Message.findOne({ _id: messageId, chat: chat._id }, { reactions: 1 }).lean();
+	if (!existing) throw new HttpError(404, 'Message not found');
+
+	const userObjectId = new mongoose.Types.ObjectId(String(userId));
+	const current = (existing.reactions || []).find((r) => String(r.user) === String(userId));
+	const shouldRemove = wantsClear || current?.emoji === cleanEmoji;
+
+	const updated = shouldRemove
+		? await Message.findOneAndUpdate({ _id: messageId, chat: chat._id }, { $pull: { reactions: { user: userObjectId } } }, { new: true })
+		: await Message.findOneAndUpdate(
+				{ _id: messageId, chat: chat._id },
+				[
+					{
+						$set: {
+							reactions: {
+								$concatArrays: [
+									{
+										$filter: {
+											input: { $ifNull: ['$reactions', []] },
+											cond: { $ne: ['$$this.user', userObjectId] },
+										},
+									},
+									[{ user: userObjectId, emoji: cleanEmoji }],
+								],
+							},
+						},
+					},
+				],
+				{ new: true }
+		  );
+
+	const reactions = toMessageDto(updated).reactions;
+	const payload = { chatId: String(chat._id), messageId: String(updated._id), reactions };
+	for (const participantId of chat.participants) {
+		emitToUser(String(participantId), 'messageReaction', payload);
+	}
+	return payload;
+};
+
+module.exports = { createMessage, advanceStatus, reactToMessage, isValidReactionEmoji, isOnline };
