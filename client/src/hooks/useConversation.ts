@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '~/lib/api';
 import { useAuth } from '~/context/AuthContext';
 import { useSocket, useSocketEvent } from '~/context/SocketContext';
-import type { Message, MessageStatus } from '~/types';
+import type { Message, MessageReaction, MessageStatus } from '~/types';
 import { makeMessageId, mergeMessages } from '~/utils/messages';
 import { toast } from 'sonner';
 
@@ -99,6 +99,11 @@ export const useConversation = (chatId: string) => {
 		setMessages((prev) => mergeMessages(prev, prev.filter((m) => e.messageIds.includes(m._id)).map((m) => ({ ...m, status: e.status }))));
 	});
 
+	useSocketEvent<{ chatId: string; messageId: string; reactions: MessageReaction[] }>('messageReaction', (e) => {
+		if (e.chatId !== chatId) return;
+		setMessages((prev) => prev.map((m) => (m._id === e.messageId ? { ...m, reactions: e.reactions } : m)));
+	});
+
 	useSocketEvent<{ chatId: string; senderId: string }>('typing', (e) => {
 		if (e.chatId !== chatId || e.senderId === me) return;
 		setPartnerTyping(true);
@@ -155,7 +160,7 @@ export const useConversation = (chatId: string) => {
 			const content = text.trim();
 			if (!content) return;
 			const id = makeMessageId();
-			setMessages((prev) => mergeMessages(prev, [{ _id: id, chat: chatId, sender: me, content, status: 'sending', createdAt: new Date().toISOString() }]));
+			setMessages((prev) => mergeMessages(prev, [{ _id: id, chat: chatId, sender: me, content, reactions: [], status: 'sending', createdAt: new Date().toISOString() }]));
 			pending.current.set(id, { text: content });
 			emitText(id, content);
 			clearTimeout(typingTimer.current);
@@ -172,6 +177,51 @@ export const useConversation = (chatId: string) => {
 			emitText(id, p.text);
 		},
 		[setStatus, emitText]
+	);
+
+	const react = useCallback(
+		async (messageId: string, emoji: string | null) => {
+			if (!me) return;
+			const target = messagesRef.current.find((m) => m._id === messageId);
+			if (!target || target.status === 'sending' || target.status === 'failed') return;
+
+			const previous = target.reactions ?? [];
+			const mine = previous.find((r) => r.user === me);
+			const shouldRemove = !emoji || mine?.emoji === emoji;
+			const optimistic: MessageReaction[] = shouldRemove
+				? previous.filter((r) => r.user !== me)
+				: [...previous.filter((r) => r.user !== me), { user: me, emoji }];
+
+			const setReactions = (reactions: MessageReaction[]) =>
+				setMessages((prev) => prev.map((m) => (m._id === messageId ? { ...m, reactions } : m)));
+
+			setReactions(optimistic);
+
+			if (socket?.connected) {
+				socket.timeout(SEND_TIMEOUT_MS).emit(
+					'reactMessage',
+					{ chatId, messageId, emoji },
+					(err: Error | null, res?: { ok: boolean; reactions?: MessageReaction[]; error?: string }) => {
+						if (err || !res?.ok) {
+							setReactions(previous);
+							toast.error(res?.error || 'Could not update reaction');
+							return;
+						}
+						if (res.reactions) setReactions(res.reactions);
+					}
+				);
+				return;
+			}
+
+			try {
+				const { data } = await api.put(`/messages/${chatId}/${messageId}/reaction`, { emoji });
+				setReactions(data.reactions as MessageReaction[]);
+			} catch (err) {
+				setReactions(previous);
+				toast.error(errorMessage(err, 'Could not update reaction'));
+			}
+		},
+		[chatId, me, socket]
 	);
 
 	// "typing…" for the partner: sent at most every 2.5 s while I type, and "stopTyping" 2 s after the last key
@@ -191,5 +241,5 @@ export const useConversation = (chatId: string) => {
 	}, [socket, chatId]);
 	useEffect(() => () => clearTimeout(stopTimer.current), [chatId]);
 
-	return { messages, uploads, loading, error, partnerTyping, send, sendFiles, retry, notifyTyping };
+	return { messages, uploads, loading, error, partnerTyping, send, sendFiles, retry, react, notifyTyping };
 };
