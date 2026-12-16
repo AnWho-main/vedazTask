@@ -441,9 +441,9 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 
 			{/* Message Input */}
 			<div className='sticky bottom-0 z-10 border-t border-purple-100/80 bg-white/95 px-2 pt-2 backdrop-blur sm:px-4' style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}>
-				<input type='file' multiple accept='image/png, image/jpeg, image/jpg, image/gif' style={{ display: 'none' }} onChange={(e) => fileChangeHandler(e, 'Images')} ref={imageRef} />
-				<input type='file' multiple accept='.pdf,.doc,.docx' style={{ display: 'none' }} onChange={(e) => fileChangeHandler(e, 'Files')} ref={fileRef} />
-				<input type='file' multiple accept='video/*' style={{ display: 'none' }} onChange={(e) => fileChangeHandler(e, 'Videos')} ref={videoRef} />
+				<input type='file' multiple accept='image/png,image/jpeg,image/jpg,image/gif,image/webp,image/avif' className='sr-only' onChange={(e) => fileChangeHandler(e, 'Images')} ref={imageRef} />
+				<input type='file' multiple accept='.pdf,.doc,.docx,.txt,.zip,.xls,.xlsx' className='sr-only' onChange={(e) => fileChangeHandler(e, 'Files')} ref={fileRef} />
+				<input type='file' multiple accept='video/*' className='sr-only' onChange={(e) => fileChangeHandler(e, 'Videos')} ref={videoRef} />
 				{stagedFiles.length > 0 && (
 					<div className='mb-2 flex gap-2 overflow-x-auto px-1 pb-1'>
 						{stagedFiles.map(({ id, file, preview }) => (
@@ -480,15 +480,15 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 									</Button>
 								</DropdownMenuTrigger>
 								<DropdownMenuContent side='top' align='start' className='w-44 rounded-xl border-gray-200 p-1.5 shadow-lg'>
-									<DropdownMenuItem onSelect={() => setTimeout(() => imageRef.current?.click(), 0)} className='cursor-pointer gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-gray-700 focus:bg-purple-50 focus:text-purple-800'>
+									<DropdownMenuItem onSelect={() => imageRef.current?.click()} className='cursor-pointer gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-gray-700 focus:bg-purple-50 focus:text-purple-800'>
 										<MdImage size={18} className='text-purple-600' />
 										Photo
 									</DropdownMenuItem>
-									<DropdownMenuItem onSelect={() => setTimeout(() => videoRef.current?.click(), 0)} className='cursor-pointer gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-gray-700 focus:bg-purple-50 focus:text-purple-800'>
+									<DropdownMenuItem onSelect={() => videoRef.current?.click()} className='cursor-pointer gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-gray-700 focus:bg-purple-50 focus:text-purple-800'>
 										<MdVideocam size={18} className='text-purple-600' />
 										Video
 									</DropdownMenuItem>
-									<DropdownMenuItem onSelect={() => setTimeout(() => fileRef.current?.click(), 0)} className='cursor-pointer gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-gray-700 focus:bg-purple-50 focus:text-purple-800'>
+									<DropdownMenuItem onSelect={() => fileRef.current?.click()} className='cursor-pointer gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-gray-700 focus:bg-purple-50 focus:text-purple-800'>
 										<MdFileCopy size={18} className='text-purple-600' />
 										Document
 									</DropdownMenuItem>
