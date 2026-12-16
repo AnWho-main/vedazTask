@@ -1,5 +1,5 @@
 import { ImagePlus, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { MdSend } from 'react-icons/md';
 import { Button } from '~/components/ui/button';
 import { Dialog, DialogContent, DialogTitle } from '~/components/ui/dialog';
@@ -35,7 +35,6 @@ export const ImagePreviewModal = ({
 	onSend,
 }: ImagePreviewModalProps) => {
 	const [selectedIdx, setSelectedIdx] = useState(0);
-	const addInputRef = useRef<HTMLInputElement>(null);
 
 	useEffect(() => {
 		if (selectedIdx >= images.length) setSelectedIdx(Math.max(0, images.length - 1));
@@ -51,11 +50,11 @@ export const ImagePreviewModal = ({
 				</DialogTitle>
 
 				<input
-					ref={addInputRef}
+					id='modal-add-image'
 					type='file'
 					multiple
 					accept='image/png,image/jpeg,image/jpg,image/gif,image/webp,image/avif'
-					className='sr-only'
+					className='hidden'
 					onChange={(e) => {
 						const files = e.target.files ? Array.from(e.target.files) : [];
 						e.target.value = '';
@@ -91,15 +90,14 @@ export const ImagePreviewModal = ({
 						</div>
 					))}
 					{images.length < maxImages && (
-						<button
-							type='button'
+						<label
+							htmlFor='modal-add-image'
 							aria-label='Add more photos'
-							onClick={() => addInputRef.current?.click()}
-							className='flex h-14 w-14 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg border border-dashed border-purple-300 bg-purple-50/70 text-[10px] font-medium text-[#641368] hover:bg-purple-100'
+							className='flex h-14 w-14 shrink-0 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-lg border border-dashed border-purple-300 bg-purple-50/70 text-[10px] font-medium text-[#641368] hover:bg-purple-100'
 						>
 							<ImagePlus className='h-4 w-4' />
 							Add
-						</button>
+						</label>
 					)}
 				</div>
 

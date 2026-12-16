@@ -5,7 +5,6 @@ import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Button } from '~/components/ui/button';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '~/components/ui/dialog';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '~/components/ui/dropdown-menu';
 import { Skeleton } from '~/components/ui/skeleton';
 import { ChatComposer, composerActionClass, composerIconClass } from '~/components/chat-composer';
 import { ChatSearchBar } from '~/components/ChatSearchBar';
@@ -66,11 +65,12 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	const prevLastIdRef = useRef<string | undefined>(undefined);
 	const preserveScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
 	const messageInputRef = useRef<HTMLTextAreaElement>(null);
-	const imageRef = useRef<HTMLInputElement>(null);
-	const fileRef = useRef<HTMLInputElement>(null);
-	const videoRef = useRef<HTMLInputElement>(null);
+	const attachMenuRef = useRef<HTMLDivElement>(null);
+	const messageMenuRef = useRef<HTMLDivElement>(null);
 	const [newMessage, setNewMessage] = useState('');
 	const [pickerMessageId, setPickerMessageId] = useState<string | null>(null);
+	const [menuMessageId, setMenuMessageId] = useState<string | null>(null);
+	const [attachMenuOpen, setAttachMenuOpen] = useState(false);
 	const [replyingTo, setReplyingTo] = useState<ReplySnapshot | null>(null);
 	const [editingId, setEditingId] = useState<string | null>(null);
 	const [editDraft, setEditDraft] = useState('');
@@ -132,6 +132,8 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 
 	useEffect(() => {
 		setPickerMessageId(null);
+		setMenuMessageId(null);
+		setAttachMenuOpen(false);
 		setReplyingTo(null);
 		setEditingId(null);
 		setDeleteTarget(null);
@@ -146,6 +148,31 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 			if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
 		};
 	}, [chat._id]);
+
+	useEffect(() => {
+		if (!menuMessageId && !attachMenuOpen) return;
+		const onPointerDown = (e: PointerEvent) => {
+			const target = e.target as Node;
+			if (menuMessageId && messageMenuRef.current && !messageMenuRef.current.contains(target)) {
+				setMenuMessageId(null);
+			}
+			if (attachMenuOpen && attachMenuRef.current && !attachMenuRef.current.contains(target)) {
+				setAttachMenuOpen(false);
+			}
+		};
+		const onKeyDown = (e: KeyboardEvent) => {
+			if (e.key === 'Escape') {
+				setMenuMessageId(null);
+				setAttachMenuOpen(false);
+			}
+		};
+		document.addEventListener('pointerdown', onPointerDown);
+		document.addEventListener('keydown', onKeyDown);
+		return () => {
+			document.removeEventListener('pointerdown', onPointerDown);
+			document.removeEventListener('keydown', onKeyDown);
+		};
+	}, [menuMessageId, attachMenuOpen]);
 
 	useEffect(() => {
 		if (!searchOpen) return;
@@ -607,9 +634,11 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 							const ageMs = Date.now() - new Date(msg.createdAt).getTime();
 							const canEdit = isUserMessage && canReact && !!msg.content && ageMs <= EDIT_WINDOW_MS;
 							const pickerOpen = pickerMessageId === msg._id;
+							const menuOpen = menuMessageId === msg._id;
 							const myReaction = msg.reactions?.find((r) => r.user === user?._id)?.emoji ?? null;
 							const activeSearchId = searchOpen && searchResults[searchIdx]?._id === msg._id;
 							const isHighlighted = highlightedId === msg._id || activeSearchId;
+							const menuPlacement = msgIndex >= list.length - 2 && list.length > 2 ? 'bottom-full mb-1.5' : 'top-full mt-1.5';
 							return (
 								<div
 									data-message-id={msg._id}
@@ -618,54 +647,44 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 								>
 									<div className={`flex max-w-[85%] items-center gap-1 lg:max-w-2xl ${isUserMessage ? 'flex-row' : 'flex-row-reverse'}`}>
 										{isSent && (
-											<div className={`flex shrink-0 items-center gap-1 transition-opacity ${pickerOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}`}>
+											<div
+												className={`flex shrink-0 items-center gap-1 transition-opacity ${
+													pickerOpen || menuOpen ? 'opacity-100' : 'opacity-65 group-hover:opacity-100 group-focus-within:opacity-100'
+												}`}
+											>
 												{canReact && (
 													<button
 														type='button'
 														aria-label='Add reaction'
 														title='React to message'
 														onPointerDown={(e) => e.stopPropagation()}
-														onClick={() => setPickerMessageId((cur) => (cur === msg._id ? null : msg._id))}
-														className={`flex h-7 w-7 items-center justify-center rounded-full border border-gray-200 bg-white text-gray-500 shadow-sm hover:border-purple-200 hover:bg-purple-50 hover:text-[#641368] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#641368] ${
-															pickerOpen ? 'text-[#641368]' : ''
+														onClick={() => {
+															setMenuMessageId(null);
+															setPickerMessageId((cur) => (cur === msg._id ? null : msg._id));
+														}}
+														className={`flex h-7 w-7 items-center justify-center rounded-full border border-gray-200 bg-white text-gray-600 shadow-sm hover:border-purple-200 hover:bg-purple-50 hover:text-[#641368] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#641368] ${
+															pickerOpen ? 'border-purple-300 bg-purple-50 text-[#641368]' : ''
 														}`}
 													>
 														<SmilePlus className='h-4 w-4' />
 													</button>
 												)}
-												<DropdownMenu>
-													<DropdownMenuTrigger asChild>
-														<button
-															type='button'
-															aria-label='Message actions'
-															title='Message actions'
-															className='flex h-7 w-7 items-center justify-center rounded-full border border-gray-200 bg-white text-gray-500 shadow-sm hover:border-purple-200 hover:bg-purple-50 hover:text-[#641368] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#641368]'
-														>
-															<MoreVertical className='h-4 w-4' />
-														</button>
-													</DropdownMenuTrigger>
-													<DropdownMenuContent align={isUserMessage ? 'end' : 'start'} className='w-40 rounded-xl p-1'>
-														{!isDeleted && (
-															<DropdownMenuItem onSelect={() => startReply(msg)} className='cursor-pointer gap-2 rounded-lg'>
-																<Reply className='h-4 w-4 text-[#641368]' />
-																Reply
-															</DropdownMenuItem>
-														)}
-														{canEdit && (
-															<DropdownMenuItem onSelect={() => startEdit(msg)} className='cursor-pointer gap-2 rounded-lg'>
-																<Pencil className='h-4 w-4 text-[#641368]' />
-																Edit
-															</DropdownMenuItem>
-														)}
-														<DropdownMenuItem
-															onSelect={() => setDeleteTarget(msg)}
-															className='cursor-pointer gap-2 rounded-lg text-red-600 focus:bg-red-50 focus:text-red-700'
-														>
-															<Trash2 className='h-4 w-4' />
-															Delete
-														</DropdownMenuItem>
-													</DropdownMenuContent>
-												</DropdownMenu>
+												<button
+													type='button'
+													aria-label='Message actions'
+													aria-expanded={menuOpen}
+													title='Message actions'
+													onPointerDown={(e) => e.stopPropagation()}
+													onClick={() => {
+														setPickerMessageId(null);
+														setMenuMessageId((cur) => (cur === msg._id ? null : msg._id));
+													}}
+													className={`flex h-7 w-7 items-center justify-center rounded-full border border-gray-200 bg-white text-gray-600 shadow-sm hover:border-purple-200 hover:bg-purple-50 hover:text-[#641368] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#641368] ${
+														menuOpen ? 'border-purple-300 bg-purple-50 text-[#641368]' : ''
+													}`}
+												>
+													<MoreVertical className='h-4 w-4' />
+												</button>
 											</div>
 										)}
 										<div
@@ -708,6 +727,57 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 													onSelect={(emoji) => react(msg._id, emoji)}
 													onClose={() => setPickerMessageId(null)}
 												/>
+											)}
+											{menuOpen && (
+												<div
+													ref={messageMenuRef}
+													role='menu'
+													aria-label='Message options'
+													className={`absolute z-40 min-w-[152px] rounded-xl border border-gray-200 bg-white p-1.5 text-gray-800 shadow-xl ${menuPlacement} ${
+														isUserMessage ? 'right-0' : 'left-0'
+													}`}
+												>
+													{!isDeleted && (
+														<button
+															type='button'
+															role='menuitem'
+															onClick={() => {
+																setMenuMessageId(null);
+																startReply(msg);
+															}}
+															className='flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm font-medium text-gray-800 hover:bg-purple-50 hover:text-[#641368]'
+														>
+															<Reply className='h-4 w-4 shrink-0 text-[#641368]' />
+															Reply
+														</button>
+													)}
+													{canEdit && (
+														<button
+															type='button'
+															role='menuitem'
+															onClick={() => {
+																setMenuMessageId(null);
+																startEdit(msg);
+															}}
+															className='flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm font-medium text-gray-800 hover:bg-purple-50 hover:text-[#641368]'
+														>
+															<Pencil className='h-4 w-4 shrink-0 text-[#641368]' />
+															Edit
+														</button>
+													)}
+													<button
+														type='button'
+														role='menuitem'
+														onClick={() => {
+															setMenuMessageId(null);
+															setDeleteTarget(msg);
+														}}
+														className='flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm font-medium text-red-600 hover:bg-red-50 hover:text-red-700'
+													>
+														<Trash2 className='h-4 w-4 shrink-0' />
+														Delete
+													</button>
+												</div>
 											)}
 											{/* Pointed tail at the top corner on the sender's side: 8 px stick out into the list's padding and 2 px lie over the bubble's border */}
 											{showTail &&
@@ -871,9 +941,9 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 
 			{/* Message Input */}
 			<div className='sticky bottom-0 z-10 border-t border-purple-100/80 bg-white/95 px-2 pt-2 backdrop-blur sm:px-4' style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}>
-				<input type='file' multiple accept='image/png,image/jpeg,image/jpg,image/gif,image/webp,image/avif' className='sr-only' onChange={(e) => fileChangeHandler(e, 'Images')} ref={imageRef} />
-				<input type='file' multiple accept='.pdf,.doc,.docx,.txt,.zip,.xls,.xlsx' className='sr-only' onChange={(e) => fileChangeHandler(e, 'Files')} ref={fileRef} />
-				<input type='file' multiple accept='video/*' className='sr-only' onChange={(e) => fileChangeHandler(e, 'Videos')} ref={videoRef} />
+				<input id='chat-attach-image' type='file' multiple accept='image/png,image/jpeg,image/jpg,image/gif,image/webp,image/avif' className='hidden' onChange={(e) => fileChangeHandler(e, 'Images')} />
+				<input id='chat-attach-file' type='file' multiple accept='.pdf,.doc,.docx,.txt,.zip,.xls,.xlsx' className='hidden' onChange={(e) => fileChangeHandler(e, 'Files')} />
+				<input id='chat-attach-video' type='file' multiple accept='video/*' className='hidden' onChange={(e) => fileChangeHandler(e, 'Videos')} />
 				{replyingTo && (
 					<ComposerReplyBar
 						reply={replyingTo}
@@ -911,27 +981,55 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 					onPaste={handlePaste}
 					leading={
 						<>
-							<DropdownMenu>
-								<DropdownMenuTrigger asChild>
-									<Button variant='ghost' size='icon' type='button' aria-label='Attach a file' title='Attach a file' className={composerIconClass}>
-										<MdAttachFile />
-									</Button>
-								</DropdownMenuTrigger>
-								<DropdownMenuContent side='top' align='start' className='w-44 rounded-xl border-gray-200 p-1.5 shadow-lg'>
-									<DropdownMenuItem onSelect={() => imageRef.current?.click()} className='cursor-pointer gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-gray-700 focus:bg-purple-50 focus:text-purple-800'>
-										<MdImage size={18} className='text-purple-600' />
-										Photo
-									</DropdownMenuItem>
-									<DropdownMenuItem onSelect={() => videoRef.current?.click()} className='cursor-pointer gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-gray-700 focus:bg-purple-50 focus:text-purple-800'>
-										<MdVideocam size={18} className='text-purple-600' />
-										Video
-									</DropdownMenuItem>
-									<DropdownMenuItem onSelect={() => fileRef.current?.click()} className='cursor-pointer gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-gray-700 focus:bg-purple-50 focus:text-purple-800'>
-										<MdFileCopy size={18} className='text-purple-600' />
-										Document
-									</DropdownMenuItem>
-								</DropdownMenuContent>
-							</DropdownMenu>
+							<div ref={attachMenuRef} className='relative flex items-center'>
+								<Button
+									variant='ghost'
+									size='icon'
+									type='button'
+									aria-label='Attach a file'
+									aria-expanded={attachMenuOpen}
+									title='Attach a file'
+									onClick={() => setAttachMenuOpen((v) => !v)}
+									className={`${composerIconClass} ${attachMenuOpen ? 'bg-purple-50 text-[#641368]' : ''}`}
+								>
+									<MdAttachFile />
+								</Button>
+								{attachMenuOpen && (
+									<div
+										role='menu'
+										aria-label='Attachment types'
+										className='absolute bottom-full left-0 z-40 mb-2 w-44 rounded-xl border border-gray-200 bg-white p-1.5 shadow-xl'
+									>
+										<label
+											htmlFor='chat-attach-image'
+											role='menuitem'
+											onClick={() => requestAnimationFrame(() => setAttachMenuOpen(false))}
+											className='flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-gray-800 hover:bg-purple-50 hover:text-purple-800'
+										>
+											<MdImage size={18} className='text-purple-600' />
+											Photo
+										</label>
+										<label
+											htmlFor='chat-attach-video'
+											role='menuitem'
+											onClick={() => requestAnimationFrame(() => setAttachMenuOpen(false))}
+											className='flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-gray-800 hover:bg-purple-50 hover:text-purple-800'
+										>
+											<MdVideocam size={18} className='text-purple-600' />
+											Video
+										</label>
+										<label
+											htmlFor='chat-attach-file'
+											role='menuitem'
+											onClick={() => requestAnimationFrame(() => setAttachMenuOpen(false))}
+											className='flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-gray-800 hover:bg-purple-50 hover:text-purple-800'
+										>
+											<MdFileCopy size={18} className='text-purple-600' />
+											Document
+										</label>
+									</div>
+								)}
+							</div>
 							{recording && (
 								<>
 									<Button variant='ghost' size='icon' type='button' aria-label='Discard recording' title='Discard recording' onClick={cancelRecording} className={`${composerIconClass} text-red-500 hover:text-red-600`}>
