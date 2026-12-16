@@ -2,13 +2,20 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '~/lib/api';
 import { useAuth } from '~/context/AuthContext';
 import { useSocket, useSocketEvent } from '~/context/SocketContext';
-import type { Message, MessageReaction, MessageStatus } from '~/types';
+import type { Message, MessageReaction, MessageStatus, ReplySnapshot } from '~/types';
 import { makeMessageId, mergeMessages } from '~/utils/messages';
 import { toast } from 'sonner';
 
 const SEND_TIMEOUT_MS = 10_000;
 
-type Pending = { text: string };
+type Pending = { text: string; replyTo?: ReplySnapshot | null };
+
+export interface SearchResponse {
+	results: Message[];
+	total: number;
+	page: number;
+	hasMore: boolean;
+}
 
 /**
  * Everything about one open conversation: its messages, sending (optimistic, with retry), ticks, typing.
@@ -21,6 +28,8 @@ export const useConversation = (chatId: string) => {
 	const { user } = useAuth();
 	const { socket } = useSocket();
 	const [messages, setMessages] = useState<Message[]>([]);
+	const [hasMore, setHasMore] = useState(false);
+	const [loadingOlder, setLoadingOlder] = useState(false);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
 	const [partnerTyping, setPartnerTyping] = useState(false);
@@ -37,7 +46,7 @@ export const useConversation = (chatId: string) => {
 	/** Tells the server that I have seen the partner's messages that are not yet "read" */
 	const reportRead = useCallback(
 		(list: Message[]) => {
-			const ids = list.filter((m) => m.sender !== me && m.status !== 'read').map((m) => m._id);
+			const ids = list.filter((m) => m.sender !== me && m.status !== 'read' && !m.deletedForEveryone).map((m) => m._id);
 			if (ids.length && socket && document.visibilityState === 'visible') socket.emit('messages_read', { chatId, messageIds: ids });
 		},
 		[socket, chatId, me]
@@ -46,6 +55,7 @@ export const useConversation = (chatId: string) => {
 	// Loads the latest page. Messages still being sent stay in the list.
 	const load = useCallback(async () => {
 		const { data } = await api.get(`/messages/${chatId}`);
+		setHasMore(!!data.hasMore);
 		setMessages((prev) => mergeMessages(data.messages as Message[], prev.filter((m) => m.status === 'sending' || m.status === 'failed')));
 		reportRead(data.messages);
 	}, [chatId, reportRead]);
@@ -55,6 +65,7 @@ export const useConversation = (chatId: string) => {
 		setLoading(true);
 		setError(null);
 		setMessages([]);
+		setHasMore(false);
 		setPartnerTyping(false);
 		load()
 			.catch((err) => !cancelled && setError(errorMessage(err, 'Could not load messages')))
@@ -104,6 +115,33 @@ export const useConversation = (chatId: string) => {
 		setMessages((prev) => prev.map((m) => (m._id === e.messageId ? { ...m, reactions: e.reactions } : m)));
 	});
 
+	useSocketEvent<{ chatId: string; messageId: string; content: string; editedAt: string }>('messageEdited', (e) => {
+		if (e.chatId !== chatId) return;
+		setMessages((prev) =>
+			prev.map((m) => {
+				if (m._id === e.messageId) return { ...m, content: e.content, editedAt: e.editedAt };
+				if (m.replyTo?._id === e.messageId) return { ...m, replyTo: { ...m.replyTo, content: e.content } };
+				return m;
+			})
+		);
+	});
+
+	useSocketEvent<{ chatId: string; messageId: string; scope: 'me' | 'everyone'; deletedAt?: string }>('messageDeleted', (e) => {
+		if (e.chatId !== chatId) return;
+		setMessages((prev) => {
+			const updated = e.scope === 'me' ? prev.filter((m) => m._id !== e.messageId) : prev;
+			return updated.map((m) => {
+				if (e.scope === 'everyone' && m._id === e.messageId) {
+					return { ...m, content: '', attachments: [], reactions: [], deletedForEveryone: true, deletedAt: e.deletedAt || new Date().toISOString() };
+				}
+				if (m.replyTo?._id === e.messageId) {
+					return { ...m, replyTo: { ...m.replyTo, content: '', hasAttachments: false, attachmentKind: null, deleted: true } };
+				}
+				return m;
+			});
+		});
+	});
+
 	useSocketEvent<{ chatId: string; senderId: string }>('typing', (e) => {
 		if (e.chatId !== chatId || e.senderId === me) return;
 		setPartnerTyping(true);
@@ -114,11 +152,15 @@ export const useConversation = (chatId: string) => {
 	useEffect(() => () => clearTimeout(typingTimer.current), []);
 
 	const emitText = useCallback(
-		(id: string, text: string) => {
+		(id: string, text: string, replyToId?: string | null) => {
 			if (!socket) return setStatus(id, 'failed');
-			socket.timeout(SEND_TIMEOUT_MS).emit('newMessage', { chatId, message: text, _id: id }, (err: Error | null, res?: { ok: boolean }) => {
-				if (err || !res?.ok) setStatus(id, 'failed', ['sending']);
-			});
+			socket.timeout(SEND_TIMEOUT_MS).emit(
+				'newMessage',
+				{ chatId, message: text, _id: id, ...(replyToId ? { replyTo: replyToId } : {}) },
+				(err: Error | null, res?: { ok: boolean }) => {
+					if (err || !res?.ok) setStatus(id, 'failed', ['sending']);
+				}
+			);
 		},
 		[socket, chatId, setStatus]
 	);
@@ -127,12 +169,14 @@ export const useConversation = (chatId: string) => {
 	const [uploads, setUploads] = useState<{ id: string; label: string }[]>([]);
 
 	const sendFiles = useCallback(
-		async (files: File[] | Blob, type: string) => {
+		async (files: File[] | Blob, type: string, caption = '', replyTo?: ReplySnapshot | null) => {
 			const list = Array.isArray(files) ? files : [files];
 			if (!list.length) return;
 			if (Array.isArray(files) && files.length > 5) return toast.info(`You can only send up to 5 ${type} at a time.`);
 			const form = new FormData();
 			form.append('chatId', chatId);
+			if (caption.trim()) form.append('content', caption.trim());
+			if (replyTo?._id) form.append('replyTo', replyTo._id);
 			if (Array.isArray(files)) files.forEach((f) => form.append('files', f));
 			else {
 				// A voice note: named after the format the browser recorded, so it plays everywhere
@@ -156,13 +200,15 @@ export const useConversation = (chatId: string) => {
 	);
 
 	const send = useCallback(
-		(text: string) => {
+		(text: string, replyTo?: ReplySnapshot | null) => {
 			const content = text.trim();
 			if (!content) return;
 			const id = makeMessageId();
-			setMessages((prev) => mergeMessages(prev, [{ _id: id, chat: chatId, sender: me, content, reactions: [], status: 'sending', createdAt: new Date().toISOString() }]));
-			pending.current.set(id, { text: content });
-			emitText(id, content);
+			setMessages((prev) =>
+				mergeMessages(prev, [{ _id: id, chat: chatId, sender: me, content, reactions: [], replyTo: replyTo || null, status: 'sending', createdAt: new Date().toISOString() }])
+			);
+			pending.current.set(id, { text: content, replyTo });
+			emitText(id, content, replyTo?._id);
 			clearTimeout(typingTimer.current);
 			socket?.emit('stopTyping', { chatId });
 		},
@@ -174,7 +220,7 @@ export const useConversation = (chatId: string) => {
 			const p = pending.current.get(id);
 			if (!p) return;
 			setStatus(id, 'sending');
-			emitText(id, p.text);
+			emitText(id, p.text, p.replyTo?._id);
 		},
 		[setStatus, emitText]
 	);
@@ -183,7 +229,7 @@ export const useConversation = (chatId: string) => {
 		async (messageId: string, emoji: string | null) => {
 			if (!me) return;
 			const target = messagesRef.current.find((m) => m._id === messageId);
-			if (!target || target.status === 'sending' || target.status === 'failed') return;
+			if (!target || target.status === 'sending' || target.status === 'failed' || target.deletedForEveryone) return;
 
 			const previous = target.reactions ?? [];
 			const mine = previous.find((r) => r.user === me);
@@ -224,6 +270,121 @@ export const useConversation = (chatId: string) => {
 		[chatId, me, socket]
 	);
 
+	const edit = useCallback(
+		async (messageId: string, nextContent: string): Promise<boolean> => {
+			const clean = nextContent.trim();
+			if (!clean) {
+				toast.error('Message cannot be empty');
+				return false;
+			}
+			if (socket?.connected) {
+				return new Promise((resolve) => {
+					socket.timeout(SEND_TIMEOUT_MS).emit(
+						'editMessage',
+						{ chatId, messageId, content: clean },
+						(err: Error | null, res?: { ok: boolean; message?: { content: string; editedAt: string }; error?: string }) => {
+							if (err || !res?.ok) {
+								toast.error(res?.error || 'Could not edit message');
+								resolve(false);
+								return;
+							}
+							if (res.message) {
+								setMessages((prev) => prev.map((m) => (m._id === messageId ? { ...m, content: res.message!.content, editedAt: res.message!.editedAt } : m)));
+							}
+							resolve(true);
+						}
+					);
+				});
+			}
+			try {
+				const { data } = await api.patch(`/messages/${chatId}/${messageId}`, { content: clean });
+				setMessages((prev) => prev.map((m) => (m._id === messageId ? { ...m, content: data.content, editedAt: data.editedAt } : m)));
+				return true;
+			} catch (err) {
+				toast.error(errorMessage(err, 'Could not edit message'));
+				return false;
+			}
+		},
+		[chatId, socket]
+	);
+
+	const remove = useCallback(
+		async (messageId: string, scope: 'me' | 'everyone'): Promise<boolean> => {
+			if (socket?.connected) {
+				return new Promise((resolve) => {
+					socket.timeout(SEND_TIMEOUT_MS).emit(
+						'deleteMessage',
+						{ chatId, messageId, scope },
+						(err: Error | null, res?: { ok: boolean; error?: string }) => {
+							if (err || !res?.ok) {
+								toast.error(res?.error || 'Could not delete message');
+								resolve(false);
+								return;
+							}
+							resolve(true);
+						}
+					);
+				});
+			}
+			try {
+				await api.delete(`/messages/${chatId}/${messageId}?scope=${scope}`);
+				if (scope === 'me') setMessages((prev) => prev.filter((m) => m._id !== messageId));
+				else setMessages((prev) => prev.map((m) => (m._id === messageId ? { ...m, content: '', attachments: [], reactions: [], deletedForEveryone: true } : m)));
+				return true;
+			} catch (err) {
+				toast.error(errorMessage(err, 'Could not delete message'));
+				return false;
+			}
+		},
+		[chatId, socket]
+	);
+
+	const loadOlder = useCallback(async () => {
+		if (!hasMore || loadingOlder) return;
+		const oldest = messagesRef.current.find((m) => m.status !== 'sending' && m.status !== 'failed');
+		if (!oldest) return;
+		setLoadingOlder(true);
+		try {
+			const { data } = await api.get(`/messages/${chatId}?before=${oldest._id}`);
+			setHasMore(!!data.hasMore);
+			setMessages((prev) => mergeMessages(data.messages as Message[], prev));
+			reportRead(data.messages);
+		} catch (err) {
+			toast.error(errorMessage(err, 'Could not load older messages'));
+		} finally {
+			setLoadingOlder(false);
+		}
+	}, [chatId, hasMore, loadingOlder, reportRead]);
+
+	const jumpToMessage = useCallback(
+		async (messageId: string): Promise<boolean> => {
+			if (messagesRef.current.some((m) => m._id === messageId)) return true;
+			const oldest = messagesRef.current.find((m) => m.status !== 'sending' && m.status !== 'failed');
+			try {
+				const params = new URLSearchParams({ until: messageId });
+				if (oldest) params.set('before', oldest._id);
+				const { data } = await api.get(`/messages/${chatId}?${params.toString()}`);
+				const loaded = data.messages as Message[];
+				setHasMore(!!data.hasMore);
+				setMessages((prev) => mergeMessages(loaded, prev));
+				reportRead(loaded);
+				return loaded.some((m) => m._id === messageId) || messagesRef.current.some((m) => m._id === messageId);
+			} catch (err) {
+				toast.error(errorMessage(err, 'Original message is no longer available'));
+				return false;
+			}
+		},
+		[chatId, reportRead]
+	);
+
+	const search = useCallback(
+		async (query: string, page = 1): Promise<SearchResponse> => {
+			const { data } = await api.get(`/messages/${chatId}/search`, { params: { q: query, page } });
+			return { results: data.results as Message[], total: data.total, page: data.page, hasMore: data.hasMore };
+		},
+		[chatId]
+	);
+
 	// "typing…" for the partner: sent at most every 2.5 s while I type, and "stopTyping" 2 s after the last key
 	const lastTypingSent = useRef(0);
 	const stopTimer = useRef<ReturnType<typeof setTimeout>>();
@@ -241,5 +402,23 @@ export const useConversation = (chatId: string) => {
 	}, [socket, chatId]);
 	useEffect(() => () => clearTimeout(stopTimer.current), [chatId]);
 
-	return { messages, uploads, loading, error, partnerTyping, send, sendFiles, retry, react, notifyTyping };
+	return {
+		messages,
+		uploads,
+		loading,
+		hasMore,
+		loadingOlder,
+		error,
+		partnerTyping,
+		send,
+		sendFiles,
+		retry,
+		react,
+		edit,
+		remove,
+		loadOlder,
+		jumpToMessage,
+		search,
+		notifyTyping,
+	};
 };

@@ -22,6 +22,15 @@ export interface MessageReaction {
 	emoji: string;
 }
 
+export interface ReplySnapshot {
+	_id: string;
+	sender: string;
+	content: string;
+	hasAttachments: boolean;
+	attachmentKind?: 'image' | 'video' | 'audio' | 'file' | null;
+	deleted?: boolean;
+}
+
 export interface Message {
 	_id: string;
 	chat: string;
@@ -30,6 +39,10 @@ export interface Message {
 	content: string;
 	attachments?: Attachment[];
 	reactions?: MessageReaction[];
+	replyTo?: ReplySnapshot | null;
+	editedAt?: string | null;
+	deletedForEveryone?: boolean;
+	deletedAt?: string | null;
 	type?: 'text';
 	status: MessageStatus;
 	createdAt: string;
@@ -45,6 +58,8 @@ export interface LastMessage {
 	hasAttachments: boolean;
 	senderId: string;
 	status: MessageStatus;
+	editedAt?: string | null;
+	deletedForEveryone?: boolean;
 	createdAt: string;
 }
 

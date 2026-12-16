@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '~/lib/api';
 import { useAuth } from '~/context/AuthContext';
 import { useSocket, useSocketEvent } from '~/context/SocketContext';
-import type { ChatSummary, Message, MessageStatus } from '~/types';
+import type { ChatSummary, LastMessage, Message, MessageStatus } from '~/types';
 
 export const INBOX_KEY = ['chats'];
 
@@ -77,6 +77,36 @@ export const useChatInbox = (openChatId?: string) => {
 		update((chats) =>
 			chats.map((c) => (c._id === chatId && c.lastMessage?._id && messageIds.includes(c.lastMessage._id) ? { ...c, lastMessage: { ...c.lastMessage, status } } : c))
 		)
+	);
+
+	// last message in chat was edited
+	useSocketEvent<{ chatId: string; messageId: string; content: string; editedAt: string }>('messageEdited', ({ chatId, messageId, content, editedAt }) =>
+		update((chats) =>
+			chats.map((c) =>
+				c._id === chatId && c.lastMessage?._id === messageId ? { ...c, lastMessage: { ...c.lastMessage, content, editedAt } } : c
+			)
+		)
+	);
+
+	// message deleted for me or for everyone: keep chat-list preview & unread badge accurate
+	useSocketEvent<{ chatId: string; messageId: string; scope: 'me' | 'everyone'; lastMessage?: LastMessage | null; unreadCount?: number }>(
+		'messageDeleted',
+		({ chatId, messageId, scope, lastMessage, unreadCount }) => {
+			if (scope === 'me') {
+				update((chats) =>
+					chats.map((c) => (c._id === chatId ? { ...c, lastMessage: lastMessage ?? null, unreadCount: unreadCount ?? 0 } : c))
+				);
+				return;
+			}
+			update((chats) =>
+				chats.map((c) =>
+					c._id === chatId && c.lastMessage?._id === messageId
+						? { ...c, lastMessage: { ...c.lastMessage, content: '', hasAttachments: false, deletedForEveryone: true } }
+						: c
+				)
+			);
+			queryClient.invalidateQueries({ queryKey: INBOX_KEY });
+		}
 	);
 
 	// the chat on screen has no unread messages

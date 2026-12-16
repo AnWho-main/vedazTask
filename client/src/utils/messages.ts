@@ -32,4 +32,5 @@ export const makeMessageId = () => {
 	return timestamp + random;
 };
 
-export const previewOf = (content?: string, hasAttachments?: boolean) => content || (hasAttachments ? '📎 Attachment' : '');
+export const previewOf = (content?: string, hasAttachments?: boolean, deletedForEveryone?: boolean) =>
+	deletedForEveryone ? 'This message was deleted' : content || (hasAttachments ? '📎 Attachment' : '');

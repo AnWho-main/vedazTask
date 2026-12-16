@@ -1,7 +1,24 @@
 import { splitLinks } from '~/utils/links';
 
-/** Message text with its links clickable (opens in a new tab) */
-const LinkifiedText = ({ text, className }: { text: string; className?: string }) => (
+const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const renderHighlighted = (text: string, highlight?: string) => {
+	const q = highlight?.trim();
+	if (!q) return text;
+	const parts = text.split(new RegExp(`(${escapeRegex(q)})`, 'gi'));
+	return parts.map((chunk, i) =>
+		i % 2 === 1 ? (
+			<mark key={i} className='rounded bg-yellow-200 px-0.5 text-gray-900'>
+				{chunk}
+			</mark>
+		) : (
+			chunk
+		)
+	);
+};
+
+/** Message text with clickable links and optional search-match highlighting. */
+const LinkifiedText = ({ text, className, highlight }: { text: string; className?: string; highlight?: string }) => (
 	<span className={className}>
 		{splitLinks(text).map((part, i) =>
 			part.href ? (
@@ -13,10 +30,10 @@ const LinkifiedText = ({ text, className }: { text: string; className?: string }
 					className='text-blue-600 underline underline-offset-2 break-all hover:text-blue-800'
 					onClick={(e) => e.stopPropagation()}
 				>
-					{part.text}
+					{renderHighlighted(part.text, highlight)}
 				</a>
 			) : (
-				<span key={i}>{part.text}</span>
+				<span key={i}>{renderHighlighted(part.text, highlight)}</span>
 			)
 		)}
 	</span>

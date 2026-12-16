@@ -1,5 +1,5 @@
-import { Check, CheckCheck, Clock, LoaderCircle, SmilePlus } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Ban, Check, CheckCheck, Clock, LoaderCircle, MoreVertical, Pencil, Reply, Search, SmilePlus, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { MdArrowBack, MdAttachFile, MdDelete, MdFileCopy, MdImage, MdMic, MdPause, MdSend, MdVideocam } from 'react-icons/md';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
@@ -8,38 +8,89 @@ import { Dialog, DialogClose, DialogContent, DialogTitle } from '~/components/ui
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '~/components/ui/dropdown-menu';
 import { Skeleton } from '~/components/ui/skeleton';
 import { ChatComposer, composerActionClass, composerIconClass } from '~/components/chat-composer';
+import { ChatSearchBar } from '~/components/ChatSearchBar';
+import { ImagePreviewModal, type StagedImage } from '~/components/ImagePreviewModal';
 import LinkifiedText from '~/components/LinkifiedText';
 import { MessageReactions } from '~/components/MessageReactions';
 import { ReactionPicker } from '~/components/ReactionPicker';
+import { ComposerReplyBar, QuotedReply } from '~/components/ReplyPreview';
 import RenderAttachment from '~/components/RenderAttachment';
 import { useAuth } from '~/context/AuthContext';
 import { useSocket } from '~/context/SocketContext';
 import { useConversation } from '~/hooks/useConversation';
 import { fileUrl } from '~/lib/api';
-import type { ChatSummary } from '~/types';
+import type { ChatSummary, Message, ReplySnapshot } from '~/types';
 import { fileFormat } from '~/utils/files';
 import { formatClock } from '~/utils/format';
 
 const MAX_STAGED = 5;
+const EDIT_WINDOW_MS = 15 * 60 * 1000;
+const DELETE_EVERYONE_WINDOW_MS = 60 * 60 * 1000;
 const personPic = '/assets/person.jpg';
+
+const toReplySnapshot = (msg: Message): ReplySnapshot => ({
+	_id: msg._id,
+	sender: msg.sender,
+	content: msg.content,
+	hasAttachments: (msg.attachments?.length || 0) > 0,
+	attachmentKind: msg.attachments?.[0]?.kind || null,
+	deleted: !!msg.deletedForEveryone,
+});
 
 /** One open chat: header, messages, typing bar, and the message box with attachments and voice notes */
 export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	const navigate = useNavigate();
 	const { user } = useAuth();
 	const { onlineUsers } = useSocket();
-	const { messages, uploads, loading, error, partnerTyping, send, sendFiles, retry, react, notifyTyping } = useConversation(chat._id);
+	const {
+		messages,
+		uploads,
+		loading,
+		hasMore,
+		loadingOlder,
+		error,
+		partnerTyping,
+		send,
+		sendFiles,
+		retry,
+		react,
+		edit,
+		remove,
+		loadOlder,
+		jumpToMessage,
+		search,
+		notifyTyping,
+	} = useConversation(chat._id);
 	const bottomRef = useRef<HTMLDivElement>(null);
 	const stickToBottom = useRef(true);
 	const prevLastIdRef = useRef<string | undefined>(undefined);
+	const preserveScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
 	const messageInputRef = useRef<HTMLTextAreaElement>(null);
 	const imageRef = useRef<HTMLInputElement>(null);
 	const fileRef = useRef<HTMLInputElement>(null);
 	const videoRef = useRef<HTMLInputElement>(null);
 	const [newMessage, setNewMessage] = useState('');
 	const [pickerMessageId, setPickerMessageId] = useState<string | null>(null);
+	const [replyingTo, setReplyingTo] = useState<ReplySnapshot | null>(null);
+	const [editingId, setEditingId] = useState<string | null>(null);
+	const [editDraft, setEditDraft] = useState('');
+	const [savingEdit, setSavingEdit] = useState(false);
+	const [deleteTarget, setDeleteTarget] = useState<Message | null>(null);
+	const [highlightedId, setHighlightedId] = useState<string | null>(null);
+	const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const touchOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+	// ---- In-chat search (B5) ----
+	const [searchOpen, setSearchOpen] = useState(false);
+	const [searchQuery, setSearchQuery] = useState('');
+	const [searching, setSearching] = useState(false);
+	const [searchResults, setSearchResults] = useState<Message[]>([]);
+	const [searchTotal, setSearchTotal] = useState(0);
+	const [searchPage, setSearchPage] = useState(1);
+	const [searchHasMore, setSearchHasMore] = useState(false);
+	const [searchIdx, setSearchIdx] = useState(0);
+
 	const partner = chat.partner;
 	const online = !!partner && (onlineUsers.has(partner._id) || !!partner.online);
 
@@ -51,16 +102,135 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 		touchOriginRef.current = null;
 	};
 
+	const flashHighlight = useCallback((id: string) => {
+		setHighlightedId(id);
+		if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+		highlightTimerRef.current = setTimeout(() => setHighlightedId(null), 2200);
+	}, []);
+
+	const scrollMessageIntoView = useCallback(
+		(id: string) => {
+			requestAnimationFrame(() => {
+				const node = bottomRef.current?.querySelector<HTMLElement>(`[data-message-id="${id}"]`);
+				if (node) {
+					stickToBottom.current = false;
+					node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+					flashHighlight(id);
+				}
+			});
+		},
+		[flashHighlight]
+	);
+
+	const handleJumpToMessage = useCallback(
+		async (messageId: string) => {
+			const ok = await jumpToMessage(messageId);
+			if (ok) scrollMessageIntoView(messageId);
+		},
+		[jumpToMessage, scrollMessageIntoView]
+	);
+
 	useEffect(() => {
 		setPickerMessageId(null);
+		setReplyingTo(null);
+		setEditingId(null);
+		setDeleteTarget(null);
+		setSearchOpen(false);
+		setSearchQuery('');
+		setSearchResults([]);
+		setSearchTotal(0);
+		setHighlightedId(null);
 		prevLastIdRef.current = undefined;
-		return () => clearLongPress();
+		return () => {
+			clearLongPress();
+			if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+		};
 	}, [chat._id]);
 
-	// Follow new messages, unless the reader scrolled up (their own newly sent messages always scroll down)
+	useEffect(() => {
+		if (!searchOpen) return;
+		const q = searchQuery.trim();
+		if (!q) {
+			setSearchResults([]);
+			setSearchTotal(0);
+			setSearchPage(1);
+			setSearchHasMore(false);
+			setSearchIdx(0);
+			return;
+		}
+		let cancelled = false;
+		const timer = setTimeout(async () => {
+			setSearching(true);
+			try {
+				const res = await search(q, 1);
+				if (cancelled) return;
+				setSearchResults(res.results);
+				setSearchTotal(res.total);
+				setSearchPage(res.page);
+				setSearchHasMore(res.hasMore);
+				setSearchIdx(0);
+				if (res.results[0]) await handleJumpToMessage(res.results[0]._id);
+			} catch {
+				/* search error toasted if needed */
+			} finally {
+				if (!cancelled) setSearching(false);
+			}
+		}, 250);
+		return () => {
+			cancelled = true;
+			clearTimeout(timer);
+		};
+	}, [searchOpen, searchQuery, search, handleJumpToMessage]);
+
+	const stepSearchPrev = async () => {
+		if (!searchResults.length) return;
+		const nextIdx = searchIdx + 1;
+		if (nextIdx < searchResults.length) {
+			setSearchIdx(nextIdx);
+			await handleJumpToMessage(searchResults[nextIdx]._id);
+			return;
+		}
+		if (searchHasMore) {
+			setSearching(true);
+			try {
+				const res = await search(searchQuery.trim(), searchPage + 1);
+				const merged = [...searchResults, ...res.results];
+				setSearchResults(merged);
+				setSearchPage(res.page);
+				setSearchHasMore(res.hasMore);
+				if (merged[nextIdx]) {
+					setSearchIdx(nextIdx);
+					await handleJumpToMessage(merged[nextIdx]._id);
+				}
+			} finally {
+				setSearching(false);
+			}
+		}
+	};
+
+	const stepSearchNext = async () => {
+		if (searchIdx <= 0) return;
+		const nextIdx = searchIdx - 1;
+		setSearchIdx(nextIdx);
+		if (searchResults[nextIdx]) await handleJumpToMessage(searchResults[nextIdx]._id);
+	};
+
+	const handleLoadOlder = async () => {
+		const el = bottomRef.current;
+		if (el) preserveScrollRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop };
+		await loadOlder();
+	};
+
+	// Preserve scroll when prepending older messages; otherwise follow new messages at bottom
 	useLayoutEffect(() => {
 		const el = bottomRef.current;
 		if (!el) return;
+		if (preserveScrollRef.current) {
+			const { prevHeight, prevTop } = preserveScrollRef.current;
+			preserveScrollRef.current = null;
+			el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+			return;
+		}
 		const last = messages[messages.length - 1];
 		const lastAddedByMe = last?._id !== prevLastIdRef.current && last?.sender === user?._id;
 		prevLastIdRef.current = last?._id;
@@ -185,27 +355,87 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	// Stop the microphone if the page closes mid-recording
 	useEffect(() => () => releaseMicrophone(), []);
 
-	// ---- Files: picked from the menu (sent at once) or pasted (staged until Send) ----
+	// ---- Files & Image preview modal (B6) ----
 	const [stagedFiles, setStagedFiles] = useState<{ id: string; file: File; preview: string | null }[]>([]);
+	const [stagedImages, setStagedImages] = useState<StagedImage[]>([]);
+	const [imageModalOpen, setImageModalOpen] = useState(false);
+	const [imageCaption, setImageCaption] = useState('');
+
+	const stageImagesForPreview = (files: File[]) => {
+		const room = Math.max(0, MAX_STAGED - stagedImages.length);
+		if (files.length > room) toast.info(`You can send up to ${MAX_STAGED} photos at a time.`);
+		const added: StagedImage[] = files.slice(0, room).map((file) => ({
+			id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+			file,
+			preview: URL.createObjectURL(file),
+		}));
+		if (!added.length) return;
+		setStagedImages((prev) => [...prev, ...added]);
+		if (!imageModalOpen && !imageCaption && newMessage.trim()) {
+			setImageCaption(newMessage);
+		}
+		setImageModalOpen(true);
+	};
+
+	const removeStagedImage = (id: string) => {
+		const gone = stagedImages.find((img) => img.id === id);
+		if (gone) URL.revokeObjectURL(gone.preview);
+		const next = stagedImages.filter((img) => img.id !== id);
+		setStagedImages(next);
+		if (next.length === 0) {
+			setImageModalOpen(false);
+			setImageCaption('');
+		}
+	};
+
+	const closeImageModal = () => {
+		stagedImages.forEach((img) => URL.revokeObjectURL(img.preview));
+		setStagedImages([]);
+		setImageCaption('');
+		setImageModalOpen(false);
+	};
+
+	const sendStagedImages = () => {
+		if (!stagedImages.length) return;
+		const files = stagedImages.map((img) => img.file);
+		const caption = imageCaption.trim();
+		const activeReply = replyingTo;
+		if (caption && caption === newMessage.trim()) setNewMessage('');
+		closeImageModal();
+		setReplyingTo(null);
+		sendFiles(files, 'Images', caption, activeReply);
+	};
 
 	const fileChangeHandler = (e: React.ChangeEvent<HTMLInputElement>, key: string) => {
 		const files = e.target?.files ? Array.from(e.target.files) : [];
 		e.target.value = '';
-		sendFiles(files, key);
+		if (!files.length) return;
+		if (key === 'Images') {
+			stageImagesForPreview(files);
+			return;
+		}
+		const activeReply = replyingTo;
+		setReplyingTo(null);
+		sendFiles(files, key, '', activeReply);
 	};
 
 	const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
 		const files = Array.from(e.clipboardData?.files || []);
 		if (files.length === 0) return;
 		e.preventDefault();
-		const room = Math.max(0, MAX_STAGED - stagedFiles.length);
-		if (files.length > room) toast.info(`You can send up to ${MAX_STAGED} files at a time.`);
-		const added = files.slice(0, room).map((file) => ({
-			id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-			file,
-			preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
-		}));
-		if (added.length) setStagedFiles((prev) => [...prev, ...added]);
+		const images = files.filter((f) => f.type.startsWith('image/'));
+		const others = files.filter((f) => !f.type.startsWith('image/'));
+		if (images.length) stageImagesForPreview(images);
+		if (others.length) {
+			const room = Math.max(0, MAX_STAGED - stagedFiles.length);
+			if (others.length > room) toast.info(`You can send up to ${MAX_STAGED} files at a time.`);
+			const added = others.slice(0, room).map((file) => ({
+				id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+				file,
+				preview: null,
+			}));
+			if (added.length) setStagedFiles((prev) => [...prev, ...added]);
+		}
 		messageInputRef.current?.focus();
 	};
 
@@ -220,20 +450,45 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 		const files = stagedFiles.map((f) => f.file);
 		stagedFiles.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
 		setStagedFiles([]);
-		const images = files.filter((f) => f.type.startsWith('image/'));
+		const activeReply = replyingTo;
+		setReplyingTo(null);
 		const videos = files.filter((f) => f.type.startsWith('video/'));
-		const others = files.filter((f) => !f.type.startsWith('image/') && !f.type.startsWith('video/'));
-		if (images.length) sendFiles(images, 'Images');
-		if (videos.length) sendFiles(videos, 'Videos');
-		if (others.length) sendFiles(others, 'Files');
+		const others = files.filter((f) => !f.type.startsWith('video/'));
+		if (videos.length) sendFiles(videos, 'Videos', '', activeReply);
+		if (others.length) sendFiles(others, 'Files', '', activeReply);
 	};
 
 	const handleEnterSend = () => {
 		sendStagedFiles();
 		if (newMessage.trim()) {
-			send(newMessage);
+			send(newMessage, replyingTo);
 			setNewMessage('');
+			setReplyingTo(null);
 			messageInputRef.current?.focus();
+		}
+	};
+
+	const startReply = (msg: Message) => {
+		if (msg.deletedForEveryone || msg.status === 'sending' || msg.status === 'failed') return;
+		setReplyingTo(toReplySnapshot(msg));
+		setPickerMessageId(null);
+		messageInputRef.current?.focus();
+	};
+
+	const startEdit = (msg: Message) => {
+		setEditingId(msg._id);
+		setEditDraft(msg.content);
+		setPickerMessageId(null);
+	};
+
+	const saveEdit = async () => {
+		if (!editingId || savingEdit) return;
+		setSavingEdit(true);
+		const ok = await edit(editingId, editDraft);
+		setSavingEdit(false);
+		if (ok) {
+			setEditingId(null);
+			setEditDraft('');
 		}
 	};
 
@@ -260,7 +515,37 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 						</div>
 					</div>
 				</div>
+				<Button
+					variant='ghost'
+					size='icon'
+					type='button'
+					aria-label='Search messages'
+					title='Search in chat'
+					onClick={() => setSearchOpen((v) => !v)}
+					className={`text-gray-600 hover:bg-purple-50 hover:text-[#641368] ${searchOpen ? 'bg-purple-50 text-[#641368]' : ''}`}
+				>
+					<Search className='h-5 w-5' />
+				</Button>
 			</div>
+
+			{searchOpen && (
+				<ChatSearchBar
+					query={searchQuery}
+					onQueryChange={setSearchQuery}
+					searching={searching}
+					total={searchTotal}
+					activeIndex={searchIdx}
+					hasResults={searchResults.length > 0}
+					onPrev={stepSearchPrev}
+					onNext={stepSearchNext}
+					onClose={() => {
+						setSearchOpen(false);
+						setSearchQuery('');
+						setSearchResults([]);
+						setSearchTotal(0);
+					}}
+				/>
+			)}
 
 			<div
 				className='min-h-0 flex-1 space-y-4 overflow-y-auto overflow-x-hidden bg-gray-50 p-4'
@@ -292,6 +577,19 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 				/>
 				{!loading ? (
 					<>
+						{hasMore && (
+							<div className='flex justify-center pb-1'>
+								<button
+									type='button'
+									onClick={handleLoadOlder}
+									disabled={loadingOlder}
+									className='flex items-center gap-1.5 rounded-full border border-purple-200 bg-white px-3.5 py-1 text-xs font-medium text-[#641368] shadow-sm hover:bg-purple-50 disabled:opacity-60'
+								>
+									{loadingOlder && <LoaderCircle className='h-3.5 w-3.5 animate-spin' />}
+									{loadingOlder ? 'Loading older…' : 'Load older messages'}
+								</button>
+							</div>
+						)}
 						{error && <p className='mx-auto w-fit rounded-lg bg-white px-4 py-2 text-sm text-red-600 shadow-sm'>{error}</p>}
 						{!error && messages.length === 0 && uploads.length === 0 && (
 							<div className='flex justify-center'>
@@ -303,25 +601,72 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 							const prevMsg = msgIndex > 0 ? list[msgIndex - 1] : null;
 							const continuesGroup = !!prevMsg && (prevMsg.sender === user?._id) === isUserMessage;
 							const showTail = !continuesGroup;
-							const canReact = msg.status !== 'sending' && msg.status !== 'failed';
+							const isDeleted = !!msg.deletedForEveryone;
+							const isSent = msg.status !== 'sending' && msg.status !== 'failed';
+							const canReact = isSent && !isDeleted;
+							const ageMs = Date.now() - new Date(msg.createdAt).getTime();
+							const canEdit = isUserMessage && canReact && !!msg.content && ageMs <= EDIT_WINDOW_MS;
 							const pickerOpen = pickerMessageId === msg._id;
 							const myReaction = msg.reactions?.find((r) => r.user === user?._id)?.emoji ?? null;
+							const activeSearchId = searchOpen && searchResults[searchIdx]?._id === msg._id;
+							const isHighlighted = highlightedId === msg._id || activeSearchId;
 							return (
-								<div className={`group flex flex-col ${isUserMessage ? 'items-end' : 'items-start'} ${continuesGroup ? '!mt-1' : ''}`} key={msg._id}>
-									<div className={`flex max-w-[85%] items-center gap-1.5 lg:max-w-2xl ${isUserMessage ? 'flex-row' : 'flex-row-reverse'}`}>
-										{canReact && (
-											<button
-												type='button'
-												aria-label='Add reaction'
-												title='React to message'
-												onPointerDown={(e) => e.stopPropagation()}
-												onClick={() => setPickerMessageId((cur) => (cur === msg._id ? null : msg._id))}
-												className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-gray-200 bg-white text-gray-500 shadow-sm transition-opacity hover:border-purple-200 hover:bg-purple-50 hover:text-[#641368] focus:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#641368] ${
-													pickerOpen ? 'opacity-100 text-[#641368]' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-												}`}
-											>
-												<SmilePlus className='h-4 w-4' />
-											</button>
+								<div
+									data-message-id={msg._id}
+									className={`group flex flex-col ${isUserMessage ? 'items-end' : 'items-start'} ${continuesGroup ? '!mt-1' : ''}`}
+									key={msg._id}
+								>
+									<div className={`flex max-w-[85%] items-center gap-1 lg:max-w-2xl ${isUserMessage ? 'flex-row' : 'flex-row-reverse'}`}>
+										{isSent && (
+											<div className={`flex shrink-0 items-center gap-1 transition-opacity ${pickerOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}`}>
+												{canReact && (
+													<button
+														type='button'
+														aria-label='Add reaction'
+														title='React to message'
+														onPointerDown={(e) => e.stopPropagation()}
+														onClick={() => setPickerMessageId((cur) => (cur === msg._id ? null : msg._id))}
+														className={`flex h-7 w-7 items-center justify-center rounded-full border border-gray-200 bg-white text-gray-500 shadow-sm hover:border-purple-200 hover:bg-purple-50 hover:text-[#641368] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#641368] ${
+															pickerOpen ? 'text-[#641368]' : ''
+														}`}
+													>
+														<SmilePlus className='h-4 w-4' />
+													</button>
+												)}
+												<DropdownMenu>
+													<DropdownMenuTrigger asChild>
+														<button
+															type='button'
+															aria-label='Message actions'
+															title='Message actions'
+															className='flex h-7 w-7 items-center justify-center rounded-full border border-gray-200 bg-white text-gray-500 shadow-sm hover:border-purple-200 hover:bg-purple-50 hover:text-[#641368] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#641368]'
+														>
+															<MoreVertical className='h-4 w-4' />
+														</button>
+													</DropdownMenuTrigger>
+													<DropdownMenuContent align={isUserMessage ? 'end' : 'start'} className='w-40 rounded-xl p-1'>
+														{!isDeleted && (
+															<DropdownMenuItem onSelect={() => startReply(msg)} className='cursor-pointer gap-2 rounded-lg'>
+																<Reply className='h-4 w-4 text-[#641368]' />
+																Reply
+															</DropdownMenuItem>
+														)}
+														{canEdit && (
+															<DropdownMenuItem onSelect={() => startEdit(msg)} className='cursor-pointer gap-2 rounded-lg'>
+																<Pencil className='h-4 w-4 text-[#641368]' />
+																Edit
+															</DropdownMenuItem>
+														)}
+														<DropdownMenuItem
+															onSelect={() => setDeleteTarget(msg)}
+															className='cursor-pointer gap-2 rounded-lg text-red-600 focus:bg-red-50 focus:text-red-700'
+														>
+															<Trash2 className='h-4 w-4' />
+															Delete
+														</DropdownMenuItem>
+													</DropdownMenuContent>
+												</DropdownMenu>
+											</div>
 										)}
 										<div
 											onTouchStart={(e) => {
@@ -336,15 +681,24 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 											onTouchMove={(e) => {
 												if (!touchOriginRef.current || e.touches.length !== 1) return;
 												const touch = e.touches[0];
-												if (Math.abs(touch.clientX - touchOriginRef.current.x) > 10 || Math.abs(touch.clientY - touchOriginRef.current.y) > 10) {
+												const dx = touch.clientX - touchOriginRef.current.x;
+												const dy = touch.clientY - touchOriginRef.current.y;
+												if (dx > 50 && Math.abs(dy) < 30) {
+													clearLongPress();
+													startReply(msg);
+													return;
+												}
+												if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
 													clearLongPress();
 												}
 											}}
 											onTouchEnd={clearLongPress}
 											onTouchCancel={clearLongPress}
-											className={`relative min-w-0 rounded-xl border px-4 py-3 shadow-sm ${
+											className={`relative min-w-0 rounded-xl border px-4 py-3 shadow-sm transition-shadow ${
 												isUserMessage ? 'border-[#FFE1FE] bg-[#FFE1FE] text-black' : 'border-gray-200 bg-white text-gray-900'
-											} ${showTail ? (isUserMessage ? 'rounded-tr-none' : 'rounded-tl-none') : ''}`}
+											} ${showTail ? (isUserMessage ? 'rounded-tr-none' : 'rounded-tl-none') : ''} ${
+												isHighlighted ? 'ring-2 ring-[#641368]/70 ring-offset-1' : ''
+											}`}
 										>
 											{pickerOpen && (
 												<ReactionPicker
@@ -368,16 +722,90 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 														<path d='M10 0.5 H0.9 L8.5 12' fill='none' stroke='#E5E7EB' strokeWidth='1' />
 													</svg>
 												))}
-											{msg.attachments?.map((attachment, index) => (
-												<div className='mb-2 max-w-[100%]' key={index}>
-													<RenderAttachment file={fileFormat(attachment.url, attachment.kind)} url={fileUrl(attachment.url)} name={attachment.name} />
-												</div>
-											))}
-											{/* A very long word (or link) breaks inside the bubble instead of running out of it */}
-											{msg.content && <LinkifiedText className='whitespace-pre-wrap text-sm leading-relaxed [overflow-wrap:anywhere] sm:text-base' text={msg.content.trim()} />}
+											{isDeleted ? (
+												<p className='flex items-center gap-1.5 text-sm italic text-gray-500'>
+													<Ban className='h-4 w-4 shrink-0' />
+													<span>This message was deleted</span>
+												</p>
+											) : (
+												<>
+													{msg.replyTo && (
+														<QuotedReply
+															reply={msg.replyTo}
+															me={user?._id ?? ''}
+															partnerName={partner?.name || 'User'}
+															isUserMessage={isUserMessage}
+															onJump={handleJumpToMessage}
+														/>
+													)}
+													{msg.attachments?.map((attachment, index) => (
+														<div className='mb-2 max-w-[100%]' key={index}>
+															<RenderAttachment file={fileFormat(attachment.url, attachment.kind)} url={fileUrl(attachment.url)} name={attachment.name} />
+														</div>
+													))}
+													{editingId === msg._id ? (
+														<div className='min-w-[200px] space-y-2'>
+															<textarea
+																autoFocus
+																rows={2}
+																value={editDraft}
+																onChange={(e) => setEditDraft(e.target.value)}
+																onKeyDown={(e) => {
+																	if (e.key === 'Escape') {
+																		setEditingId(null);
+																		setEditDraft('');
+																	} else if (e.key === 'Enter' && !e.shiftKey) {
+																		e.preventDefault();
+																		saveEdit();
+																	}
+																}}
+																maxLength={4000}
+																aria-label='Edit message'
+																className='w-full resize-none rounded-lg border border-purple-300 bg-white px-2.5 py-1.5 text-sm text-gray-900 outline-none focus:ring-2 focus:ring-purple-200'
+															/>
+															<div className='flex justify-end gap-1.5'>
+																<Button
+																	type='button'
+																	variant='ghost'
+																	size='sm'
+																	onClick={() => {
+																		setEditingId(null);
+																		setEditDraft('');
+																	}}
+																	className='h-7 px-2.5 text-xs'
+																>
+																	Cancel
+																</Button>
+																<Button
+																	type='button'
+																	size='sm'
+																	disabled={savingEdit || !editDraft.trim()}
+																	onClick={saveEdit}
+																	className='h-7 bg-[#641368] px-3 text-xs text-white hover:bg-[#7a1a7e]'
+																>
+																	{savingEdit ? 'Saving…' : 'Save'}
+																</Button>
+															</div>
+														</div>
+													) : (
+														msg.content && (
+															<LinkifiedText
+																className='whitespace-pre-wrap text-sm leading-relaxed [overflow-wrap:anywhere] sm:text-base'
+																text={msg.content.trim()}
+																highlight={searchOpen ? searchQuery : undefined}
+															/>
+														)
+													)}
+												</>
+											)}
 											<p className={`mt-1 flex items-center justify-end gap-1 text-right text-[10px] ${isUserMessage ? 'text-black/60' : 'text-gray-400'}`}>
+												{msg.editedAt && !isDeleted && (
+													<span className='italic' title={`Edited at ${formatClock(msg.editedAt)}`}>
+														edited
+													</span>
+												)}
 												<span>{formatClock(msg.createdAt)}</span>
-												{isUserMessage && (
+												{isUserMessage && !isDeleted && (
 													<span>
 														{msg.status === 'sending' && <Clock className='inline h-3 w-3 text-gray-500' />}
 														{msg.status === 'failed' && (
@@ -393,13 +821,15 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 											</p>
 										</div>
 									</div>
-									<MessageReactions
-										reactions={msg.reactions}
-										me={user?._id ?? ''}
-										partnerName={partner?.name || 'User'}
-										align={isUserMessage ? 'right' : 'left'}
-										onToggle={(emoji) => react(msg._id, emoji)}
-									/>
+									{!isDeleted && (
+										<MessageReactions
+											reactions={msg.reactions}
+											me={user?._id ?? ''}
+											partnerName={partner?.name || 'User'}
+											align={isUserMessage ? 'right' : 'left'}
+											onToggle={(emoji) => react(msg._id, emoji)}
+										/>
+									)}
 								</div>
 							);
 						})}
@@ -444,6 +874,14 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 				<input type='file' multiple accept='image/png,image/jpeg,image/jpg,image/gif,image/webp,image/avif' className='sr-only' onChange={(e) => fileChangeHandler(e, 'Images')} ref={imageRef} />
 				<input type='file' multiple accept='.pdf,.doc,.docx,.txt,.zip,.xls,.xlsx' className='sr-only' onChange={(e) => fileChangeHandler(e, 'Files')} ref={fileRef} />
 				<input type='file' multiple accept='video/*' className='sr-only' onChange={(e) => fileChangeHandler(e, 'Videos')} ref={videoRef} />
+				{replyingTo && (
+					<ComposerReplyBar
+						reply={replyingTo}
+						me={user?._id ?? ''}
+						partnerName={partner?.name || 'User'}
+						onCancel={() => setReplyingTo(null)}
+					/>
+				)}
 				{stagedFiles.length > 0 && (
 					<div className='mb-2 flex gap-2 overflow-x-auto px-1 pb-1'>
 						{stagedFiles.map(({ id, file, preview }) => (
@@ -539,6 +977,62 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 							Cancel
 						</Button>
 						<Button onClick={sendAudioMessage}>Send Voice Message</Button>
+					</div>
+				</DialogContent>
+			</Dialog>
+
+			{/* Image Preview Modal (B6) */}
+			<ImagePreviewModal
+				open={imageModalOpen}
+				images={stagedImages}
+				maxImages={MAX_STAGED}
+				caption={imageCaption}
+				onCaptionChange={setImageCaption}
+				onAddFiles={stageImagesForPreview}
+				onRemove={removeStagedImage}
+				onClose={closeImageModal}
+				onSend={sendStagedImages}
+			/>
+
+			{/* Delete Message Dialog (B3) */}
+			<Dialog open={!!deleteTarget} onOpenChange={(open) => !open && setDeleteTarget(null)}>
+				<DialogContent className='max-w-sm'>
+					<DialogTitle>Delete message?</DialogTitle>
+					<p className='text-sm text-gray-500'>Choose who this message should be removed for.</p>
+					<div className='mt-2 flex flex-col gap-2'>
+						{deleteTarget &&
+							deleteTarget.sender === user?._id &&
+							!deleteTarget.deletedForEveryone &&
+							Date.now() - new Date(deleteTarget.createdAt).getTime() <= DELETE_EVERYONE_WINDOW_MS && (
+								<Button
+									type='button'
+									variant='destructive'
+									onClick={async () => {
+										const target = deleteTarget;
+										setDeleteTarget(null);
+										await remove(target._id, 'everyone');
+									}}
+									className='w-full justify-center'
+								>
+									Delete for everyone
+								</Button>
+							)}
+						<Button
+							type='button'
+							variant='outline'
+							onClick={async () => {
+								if (!deleteTarget) return;
+								const target = deleteTarget;
+								setDeleteTarget(null);
+								await remove(target._id, 'me');
+							}}
+							className='w-full justify-center'
+						>
+							Delete for me
+						</Button>
+						<Button type='button' variant='ghost' onClick={() => setDeleteTarget(null)} className='w-full justify-center'>
+							Cancel
+						</Button>
 					</div>
 				</DialogContent>
 			</Dialog>
