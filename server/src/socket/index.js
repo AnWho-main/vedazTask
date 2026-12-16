@@ -5,7 +5,7 @@ const env = require('../config/env');
 const { verifyToken } = require('../utils/token');
 const { findChatFor, otherParticipant } = require('../utils/chatAccess');
 const { setIO, userRoom, emitToUser, isOnline } = require('./realtime');
-const { createMessage, advanceStatus, reactToMessage } = require('../services/messageService');
+const { createMessage, advanceStatus, reactToMessage, editMessage, deleteMessage } = require('../services/messageService');
 
 const MAX_LENGTH = 4000;
 
@@ -16,13 +16,17 @@ const partnerIdsOf = async (userId) => {
 
 /**
  * Socket events (client -> server)
- *   newMessage { chatId, message, _id }     send a text message; `_id` is made up by the sender's app
+ *   newMessage { chatId, message, _id, replyTo? } send a text message; `_id` is made up by the sender's app
+ *   editMessage { chatId, messageId, content }    edit your text message (within 15 min)
+ *   deleteMessage { chatId, messageId, scope }    delete for me or for everyone (within 1 hr)
  *   reactMessage { chatId, messageId, emoji } toggle/set/remove a reaction on a message
  *   message_delivered { chatId, messageIds }  my app has these messages
  *   messages_read { chatId, messageIds }      I'm looking at these messages
  *   typing { chatId } / stopTyping { chatId }
  * Socket events (server -> client)
  *   messageSent, newMessageReceived           a message (to the sender's apps / the receiver's apps)
+ *   messageEdited { chatId, messageId, content, editedAt }
+ *   messageDeleted { chatId, messageId, scope, deletedAt?, lastMessage?, unreadCount? }
  *   messageReaction { chatId, messageId, reactions } reaction list changed (to both participants' apps)
  *   messages_status { chatId, messageIds, status }   ticks changed (to the sender's apps)
  *   typing / stopTyping { chatId, senderId }
@@ -60,11 +64,11 @@ const setupSocket = (httpServer) => {
 				const chat = await findChatFor(payload.chatId, me);
 				if (!chat) return reply({ ok: false, error: 'Chat not found' });
 				// The receiver comes from the chat, never from the client
-				await createMessage({ chat, senderId: me, id: payload._id, content });
+				await createMessage({ chat, senderId: me, id: payload._id, content, replyToId: payload.replyTo || null });
 				reply({ ok: true });
 			} catch (err) {
-				console.error('[socket] newMessage failed:', err.message);
-				reply({ ok: false, error: 'Could not send the message' });
+				if (!err.status) console.error('[socket] newMessage failed:', err.message);
+				reply({ ok: false, error: err.status ? err.message : 'Could not send the message' });
 			}
 		});
 
@@ -95,6 +99,42 @@ const setupSocket = (httpServer) => {
 			} catch (err) {
 				if (!err.status) console.error('[socket] reactMessage failed:', err.message);
 				reply({ ok: false, error: err.status ? err.message : 'Could not update reaction' });
+			}
+		});
+
+		socket.on('editMessage', async (payload = {}, ack) => {
+			const reply = typeof ack === 'function' ? ack : () => {};
+			try {
+				const chat = await findChatFor(payload.chatId, me);
+				if (!chat) return reply({ ok: false, error: 'Chat not found' });
+				const result = await editMessage({
+					chat,
+					messageId: payload.messageId,
+					userId: me,
+					content: payload.content,
+				});
+				reply({ ok: true, message: result });
+			} catch (err) {
+				if (!err.status) console.error('[socket] editMessage failed:', err.message);
+				reply({ ok: false, error: err.status ? err.message : 'Could not edit message' });
+			}
+		});
+
+		socket.on('deleteMessage', async (payload = {}, ack) => {
+			const reply = typeof ack === 'function' ? ack : () => {};
+			try {
+				const chat = await findChatFor(payload.chatId, me);
+				if (!chat) return reply({ ok: false, error: 'Chat not found' });
+				const result = await deleteMessage({
+					chat,
+					messageId: payload.messageId,
+					userId: me,
+					scope: payload.scope,
+				});
+				reply({ ok: true, result });
+			} catch (err) {
+				if (!err.status) console.error('[socket] deleteMessage failed:', err.message);
+				reply({ ok: false, error: err.status ? err.message : 'Could not delete message' });
 			}
 		});
 

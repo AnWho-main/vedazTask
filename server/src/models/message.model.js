@@ -27,6 +27,11 @@ const messageSchema = new Schema(
 		content: { type: String, trim: true, maxlength: 4000, default: '' },
 		attachments: { type: [attachmentSchema], default: [] },
 		reactions: { type: [reactionSchema], default: [] },
+		replyTo: { type: Schema.Types.ObjectId, ref: 'Message', default: null },
+		editedAt: { type: Date, default: null },
+		deletedFor: { type: [{ type: Schema.Types.ObjectId, ref: 'User' }], default: [] },
+		deletedForEveryone: { type: Boolean, default: false },
+		deletedAt: { type: Date, default: null },
 		// Extension point: new kinds of message (reply, system notice, ...) get a new type
 		type: { type: String, enum: ['text'], default: 'text' },
 		// sent -> delivered (receiver's app has it) -> read (receiver opened the chat)
@@ -37,5 +42,6 @@ const messageSchema = new Schema(
 
 messageSchema.index({ chat: 1, createdAt: -1 });
 messageSchema.index({ chat: 1, sender: 1, status: 1 });
+messageSchema.index({ chat: 1, content: 'text' });
 
 module.exports = model('Message', messageSchema);

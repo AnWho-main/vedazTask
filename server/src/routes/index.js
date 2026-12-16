@@ -22,9 +22,12 @@ router.get('/chats', isLoggedIn, chats.listChats);
 router.post('/chats', isLoggedIn, chats.accessChat);
 router.get('/chats/:chatId', isLoggedIn, chats.getChat);
 
+router.get('/messages/:chatId/search', isLoggedIn, messages.searchMessages);
 router.get('/messages/:chatId', isLoggedIn, messages.listMessages);
 router.put('/messages/read/:chatId', isLoggedIn, messages.markChatRead);
 router.put('/messages/:chatId/:messageId/reaction', isLoggedIn, messages.reactMessage);
+router.patch('/messages/:chatId/:messageId', isLoggedIn, messages.editMessage);
+router.delete('/messages/:chatId/:messageId', isLoggedIn, messages.deleteMessage);
 router.post('/messages/attachments', isLoggedIn, attachmentUpload, messages.sendAttachments);
 
 module.exports = router;
